@@ -39,6 +39,7 @@ struct ContentView: View {
                 onEject: { controller.eject() },
                 onIdentify: { showIdentifySheet = true }
             )
+            .fixedSize(horizontal: false, vertical: true)
             MainTabView(
                 controller: controller,
                 libraryStore: libraryStore,
@@ -53,6 +54,7 @@ struct ContentView: View {
                 syncTitle: "Sync",
                 onSync: startSync
             )
+            .fixedSize(horizontal: false, vertical: true)
         }
         .frame(minWidth: 880, minHeight: 600)
         // "New" means "not on the iPod", so the library store needs the
@@ -85,7 +87,7 @@ struct ContentView: View {
         .onChange(of: playlistStore.selectedNameKeys, initial: true) { _, _ in
             pushPlaylistSelection()
         }
-        .onChange(of: playlistStore.playlists.map(\.id)) { _, _ in
+        .onChange(of: playlistStore.playlists) { _, _ in
             pushPlaylistSelection()
         }
         .onChange(of: libraryStore.libraryRoot) { _, _ in
@@ -191,7 +193,6 @@ struct ContentView: View {
             await syncEngine.execute(
                 plan: plan,
                 libraryRoot: root,
-                playlists: playlistsToSync,
                 device: device
             )
             // Refresh device info + storage so the bottom bar reflects the new totals.

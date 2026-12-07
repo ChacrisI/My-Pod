@@ -11,6 +11,9 @@ final class SyncEngine {
     /// Starts at the default profile's ceiling purely so it's never nil.
     private(set) var conversionService = ConversionService(ceiling: .current)
     private var cancelRequested = false
+    private var plannedPlaylists: [Playlist] = []
+    private var plannedRoot: URL?
+    private var plannedDevice: IPodDevice?
 
     /// Phase weighting for the run in flight, derived from its plan. Only the
     /// Dock bar uses it — the in-app sheet shows real per-phase counts.
@@ -32,6 +35,9 @@ final class SyncEngine {
 
     func reset() {
         state = .idle
+        plannedRoot = nil
+        plannedDevice = nil
+        plannedPlaylists = []
         cancelRequested = false
         phaseWeights = nil
     }
@@ -87,6 +93,10 @@ final class SyncEngine {
             return
         }
 
+        guard library.scanIssues.isEmpty else {
+            state = .failed("The library scan skipped \(library.scanIssues.count) item(s). Make sure the files are readable and downloaded, then rescan before syncing.")
+            return
+        }
         let profile = DeviceProfileStore.shared.active
         let plan = Self.computePlan(
             libraryRoot: libraryRoot,
@@ -110,6 +120,9 @@ final class SyncEngine {
 
         Log.sync.info("plan: +\(plan.toAddCount) -\(plan.toRemoveCount), \(plan.unchangedCount) unchanged, \(plan.pendingConversion.count) need convert, \(plan.artworkUpdates.count) artwork")
         Log.playlist.info("plan: playlists +\(plan.playlists(.added).count) -\(plan.playlists(.removed).count) ~\(plan.playlists(.modified).count), \(plan.playlists(.unchanged).count) unchanged")
+        plannedRoot = libraryRoot
+        plannedDevice = device
+        plannedPlaylists = playlists
         state = .planned(plan)
     }
 
@@ -334,12 +347,13 @@ final class SyncEngine {
                 continue
             }
 
-            let oldKeys = Set(existing.trackIDs.compactMap { keysByTrackID[$0] })
+            let oldOrder = existing.trackIDs.compactMap { keysByTrackID[$0] }
+            let oldKeys = Set(oldOrder)
             let gained = newKeys.subtracting(oldKeys).count
             let lost = oldKeys.subtracting(newKeys).count
             changes.append(PlaylistChange(
                 name: playlist.name,
-                kind: (gained == 0 && lost == 0) ? .unchanged : .modified,
+                kind: oldOrder == resolved ? .unchanged : .modified,
                 entriesAdded: gained,
                 entriesRemoved: lost,
                 finalCount: resolved.count,
@@ -373,9 +387,13 @@ final class SyncEngine {
     func execute(
         plan: SyncPlan,
         libraryRoot: URL,
-        playlists: [Playlist],
         device: IPodDevice
     ) async {
+        guard plannedRoot == libraryRoot, plannedDevice === device else {
+            state = .failed("The library folder or iPod changed. Review a new sync plan.")
+            return
+        }
+        let playlists = plannedPlaylists
         Log.sync.info("execute started: +\(plan.toAddCount) -\(plan.toRemoveCount) convert=\(plan.pendingConversion.count)")
         cancelRequested = false
         // Ask once, up front. Every artwork count below is reported against

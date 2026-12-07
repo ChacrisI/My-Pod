@@ -184,10 +184,10 @@ static void mypod_glib_log_handler(const gchar *log_domain,
 
 IPodDB *ipod_open(const char *mountpoint, char **error)
 {
-    static int log_handler_installed = 0;
-    if (!log_handler_installed) {
+    static gsize log_handler_installed = 0;
+    if (g_once_init_enter(&log_handler_installed)) {
         g_log_set_default_handler(mypod_glib_log_handler, NULL);
-        log_handler_installed = 1;
+        g_once_init_leave(&log_handler_installed, 1);
     }
 
     if (!mountpoint) {

@@ -320,7 +320,7 @@ struct SelectionInspectorView: View {
             if let onIPod = d.isOnIPod {
                 row("Status", onIPod ? "On the iPod" : "Not on the iPod yet")
             }
-            row("Checked", d.isChecked ? "Yes" : "No")
+            row("Checked", store.isSelected(d.track) ? "Yes" : "No")
 
             Divider().padding(.vertical, 2)
 
@@ -362,7 +362,9 @@ struct SelectionInspectorView: View {
             }
 
             Divider().padding(.vertical, 2)
-            row("Checked for sync", "\(s.checked) of \(s.tracks)")
+            let selected = store.effectiveSelectedPaths
+            let checked = s.trackPaths.lazy.filter { selected.contains($0) }.count
+            row("Checked for sync", "\(checked) of \(s.tracks)")
             if let onIPod = s.onIPod {
                 row("On the iPod", "\(onIPod) of \(s.tracks)")
             }
@@ -425,14 +427,13 @@ struct SelectionInspectorView: View {
         extraAlbums = 0
 
         let conversion = store.conversion
-        let checked = store.selectedTrackPaths
         let iPodKeys = store.deviceSnapshot.map { Set($0.bytesByTrackKey.keys) }
         let current = items
 
         // One track: the detailed view, plus its album's cover.
         if current.count == 1, case let .track(track) = current[0] {
             detail = await SelectionInspector.detail(
-                for: track, checkedPaths: checked, iPodKeys: iPodKeys, conversion: conversion
+                for: track, iPodKeys: iPodKeys, conversion: conversion
             )
             artwork = await SelectionInspector.artwork(
                 albumDirectory: track.url.deletingLastPathComponent(),
@@ -486,7 +487,6 @@ struct SelectionInspectorView: View {
             tracks: tracks,
             artists: artistNames.count,
             albums: albumIDs.count,
-            checkedPaths: checked,
             iPodKeys: iPodKeys,
             conversion: conversion
         )

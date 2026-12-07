@@ -31,6 +31,7 @@ struct SyncStats: Sendable, Equatable {
 actor IPodDevice {
     let mountpoint: URL
     private nonisolated(unsafe) var db: OpaquePointer?
+    private var photoArtwork: PhotoArtwork?
 
     init(mountpoint: URL) {
         self.mountpoint = mountpoint
@@ -49,12 +50,17 @@ actor IPodDevice {
         }
         ipod_free_string(errorPtr)
         self.db = handle
+        if PhotoArtwork.applies(modelCode: deviceInfo()?.modelNumber,
+                                appleUSBProductID: USBSerial.appleProductID(for: mountpoint)) {
+            photoArtwork = PhotoArtwork()
+        }
     }
 
     func close() {
         guard let db else { return }
         ipod_close(db)
         self.db = nil
+        photoArtwork = nil
     }
 
     func save() throws {
@@ -142,13 +148,23 @@ actor IPodDevice {
         let nfcGenre  = genre?.precomposedStringWithCanonicalMapping
         let nfcFiletype = filetype?.precomposedStringWithCanonicalMapping
 
+        var preparedArtwork: String?
+        if let artworkPath {
+            do {
+                preparedArtwork = try prepareArtwork(at: artworkPath)
+            } catch {
+                // A failed image conversion must not prevent the song from syncing.
+                Log.artwork.warning("Couldn't prepare iPod Photo artwork: \(error.localizedDescription)")
+            }
+        }
+
         let result: IPodResult = filepath.path.withCString { fpath in
             nfcTitle.withCString { t in
                 nfcArtist.withCString { a in
                     nfcAlbum.withCString { al in
                         let genreCStr = nfcGenre?.withCString { strdup($0) }
                         let filetypeCStr = nfcFiletype?.withCString { strdup($0) }
-                        let artworkCStr = artworkPath?.withCString { strdup($0) }
+                        let artworkCStr = preparedArtwork?.withCString { strdup($0) }
                         defer {
                             free(genreCStr)
                             free(filetypeCStr)
@@ -258,7 +274,8 @@ actor IPodDevice {
     /// libgpod renders the actual thumbnails lazily on the next `save()`.
     func setTrackArtwork(trackID: UInt32, imagePath: String) throws {
         guard let db else { throw IPodError.notOpen }
-        let result = imagePath.withCString { cstr in
+        let preparedArtwork = try prepareArtwork(at: imagePath)
+        let result = preparedArtwork.withCString { cstr in
             ipod_set_track_artwork(db, trackID, cstr)
         }
         if result.success == 0 {
@@ -267,6 +284,11 @@ actor IPodDevice {
             throw IPodError.saveFailed(msg)
         }
         ipod_free_string(result.error)
+    }
+
+    private func prepareArtwork(at path: String) throws -> String {
+        guard let photoArtwork else { return path }
+        return try photoArtwork.prepare(URL(fileURLWithPath: path)).path
     }
 
     /// Mirror `folder` to the iPod via `ipod_sync_folder`. The folder must be

@@ -67,8 +67,10 @@ struct MusicTabView: View {
             HSplitView {
                 LibraryTreeView(store: store)
                     .frame(minWidth: 360)
-                detailPanel
-                    .frame(minWidth: 240)
+                ScrollView {
+                    detailPanel
+                }
+                .frame(minWidth: 240)
             }
         }
     }
@@ -128,7 +130,6 @@ struct MusicTabView: View {
 
             SelectionInspectorView(store: store)
 
-            Spacer(minLength: 0)
         }
         .padding(16)
     }

@@ -126,6 +126,7 @@ final class IPodController {
         do {
             try await device.open()
         } catch {
+            guard self.device === device else { return }
             Log.device.error("open failed at \(url.path): \(error.localizedDescription)")
             self.status = .error(error.localizedDescription)
             return

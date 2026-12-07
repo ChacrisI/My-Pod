@@ -199,9 +199,7 @@ private struct TrackRow: View {
 
 // MARK: - Generic row container
 
-/// Shared chrome for every row in the tree. The chevron and checkbox both
-/// live inside Buttons, so taps on those don't bubble out to the row-wide
-/// gesture handlers below — only clicks on the label area drive selection.
+/// Keep selection gestures on the label, separate from the row's buttons.
 private struct TreeRow<Label: View>: View {
     let indentLevel: Int
     let chevron: TreeChevron?
@@ -213,51 +211,49 @@ private struct TreeRow<Label: View>: View {
     var draggable: URL? = nil
     @ViewBuilder let label: () -> Label
 
-    private static var indentStep: CGFloat { 18 }
-    private static var chevronWidth: CGFloat { 14 }
+    var body: some View {
+        LibraryTreeRowLayout(indentLevel: indentLevel, chevron: chevron, checkbox: checkbox) {
+            NewDot(isNew: isNew)
+        } label: {
+            HStack(spacing: 8, content: label)
+                .frame(maxWidth: .infinity, minHeight: 18, alignment: .leading)
+                .contentShape(Rectangle())
+                .modifier(DraggableModifier(url: draggable))
+                .highPriorityGesture(
+                    TapGesture().modifiers(.shift).onEnded { store.addToHighlight(rowID) }
+                )
+                .highPriorityGesture(
+                    TapGesture().modifiers(.option).onEnded { store.removeFromHighlight(rowID) }
+                )
+                .onTapGesture { store.setHighlight(rowID) }
+        }
+        .background(highlighted ? Color.accentColor.opacity(0.20) : Color.clear)
+    }
+}
+
+/// The Music tab and playlist editor share row spacing and disclosure controls.
+struct LibraryTreeRowLayout<Marker: View, Label: View>: View {
+    let indentLevel: Int
+    let chevron: TreeChevron?
+    let checkbox: TristateCheckbox
+    @ViewBuilder let marker: () -> Marker
+    @ViewBuilder let label: () -> Label
 
     var body: some View {
         HStack(spacing: 8) {
-            // New-music marker sits in its own gutter *outside* the indent, so
-            // dots line up in a single column the way unread markers do in
-            // Mail rather than stepping in with the tree depth.
-            NewDot(isNew: isNew)
-
-            // Indent + chevron (or matching spacer when leaf).
-            Spacer().frame(width: CGFloat(indentLevel) * Self.indentStep)
+            marker()
+            Spacer().frame(width: CGFloat(indentLevel) * 18)
             if let chevron {
                 chevron
-                    .frame(width: Self.chevronWidth)
             } else {
-                Spacer().frame(width: Self.chevronWidth)
+                Spacer().frame(width: TreeChevron.width)
             }
-
             checkbox
-
             label()
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(highlighted ? Color.accentColor.opacity(0.20) : Color.clear)
-        .contentShape(Rectangle())
-        .modifier(DraggableModifier(url: draggable))
-        // Modifier-aware taps come first so they win over plain tap below.
-        // .modifiers(.shift) only fires when shift is held, etc., so plain
-        // clicks fall through to the unmodified handler.
-        .highPriorityGesture(
-            TapGesture().modifiers(.shift).onEnded {
-                store.addToHighlight(rowID)
-            }
-        )
-        .highPriorityGesture(
-            TapGesture().modifiers(.option).onEnded {
-                store.removeFromHighlight(rowID)
-            }
-        )
-        .onTapGesture {
-            store.setHighlight(rowID)
-        }
     }
 }
 
@@ -278,7 +274,8 @@ private struct NewDot: View {
     }
 }
 
-private struct TreeChevron: View {
+struct TreeChevron: View {
+    static let width: CGFloat = 20
     let isExpanded: Bool
     let toggle: () -> Void
 
@@ -289,9 +286,11 @@ private struct TreeChevron: View {
                 .foregroundStyle(.secondary)
                 .rotationEffect(.degrees(isExpanded ? 90 : 0))
                 .animation(.easeOut(duration: 0.12), value: isExpanded)
+                .frame(width: Self.width, height: 18)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .contentShape(Rectangle())
+        .accessibilityLabel(isExpanded ? "Collapse" : "Expand")
     }
 }
 

@@ -1,15 +1,6 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
-/// Read-only view of the `.m3u` files in the playlist folder.
-///
-/// Editing was removed deliberately: the tab could create and rename playlists
-/// but had no way to get tracks into one from the Music tab, so every path
-/// through it ended at an empty playlist. Until that gap is filled, playlists
-/// are authored wherever they already live — Finder, a text editor, another
-/// music app — and My Pod's job is to show them and sync the checked ones.
-///
-/// That makes `Refresh` load-bearing rather than a convenience: it's the only
-/// way a file edited outside the app reaches this list.
 private let wholeLibraryPlaylistReason =
     "Sync is set to your entire music library, so every playlist goes. Change it in General to pick what syncs."
 
@@ -17,15 +8,95 @@ struct PlaylistsView: View {
     @Bindable var playlistStore: PlaylistStore
     @Bindable var libraryStore: MusicLibraryStore
 
-    @State private var selection: UUID?
+    @State private var selection: URL?
+    @State private var draft: PlaylistDraft?
+    @State private var showRecent = false
+    @State private var playlistToDelete: Playlist?
+    @State private var errorMessage: String?
+    @State private var errorTitle = "Could Not Open Playlist"
 
     var body: some View {
         HSplitView {
-            playlistList
-                .frame(minWidth: 220, idealWidth: 260)
-            detail
-                .frame(minWidth: 360)
+            // Give the split view stable sizing inputs, independent of the
+            // selected playlist, its title and its track list.
+            GeometryReader { _ in
+                playlistList
+            }
+            .frame(minWidth: 280, idealWidth: 450)
+
+            GeometryReader { _ in
+                detail
+            }
+            .frame(minWidth: 360, idealWidth: 450)
         }
+        .background(Color(nsColor: .textBackgroundColor))
+        .sheet(item: $draft) { draft in
+            PlaylistEditor(draft: draft, store: playlistStore, library: libraryStore.library)
+        }
+        .sheet(isPresented: $showRecent) {
+            if let root = libraryStore.libraryRoot {
+                RecentPlaylistSheet(root: root, store: playlistStore)
+            }
+        }
+        .confirmationDialog("Delete Playlist?", isPresented: Binding(
+            get: { playlistToDelete != nil }, set: { if !$0 { playlistToDelete = nil } }
+        ), titleVisibility: .visible, presenting: playlistToDelete) { playlist in
+            Button("Move to Trash", role: .destructive) { delete(playlist) }
+        } message: { playlist in
+            Text("Move “\(playlist.name)” to the Trash? The song files will stay in your library.")
+        }
+        .alert(errorTitle, isPresented: Binding(
+            get: { errorMessage != nil }, set: { if !$0 { errorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(errorMessage ?? "")
+        }
+    }
+
+    private func newPlaylist() {
+        draft = PlaylistDraft(name: "Untitled Playlist", entries: [], directory: playlistStore.directory)
+    }
+
+    private func edit(_ playlist: Playlist) {
+        do {
+            let bytes = try Data(contentsOf: playlist.fileURL)
+            let parsed = try M3UParser.parse(bytes)
+            let currentName = parsed.name.flatMap { $0.isEmpty ? nil : $0 }
+                ?? playlist.fileURL.deletingPathExtension().lastPathComponent
+            var original = playlist
+            original.name = currentName
+            draft = PlaylistDraft(name: currentName, entries: parsed.entries, directory: playlistStore.directory,
+                                  original: original, originalBytes: bytes)
+        } catch { showError("Could Not Open Playlist", error) }
+    }
+
+    private func importPlaylist() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = ["m3u", "m3u8"].compactMap { UTType(filenameExtension: $0) }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let parsed = try M3UParser.parse(url, relativeTo: url.deletingLastPathComponent())
+            guard !parsed.entries.contains(where: { $0.path.contains("://") && !$0.isAbsolute }) else {
+                throw PlaylistFileError.message("This editor imports playlists with local file paths.")
+            }
+            draft = PlaylistDraft(name: parsed.name ?? url.deletingPathExtension().lastPathComponent,
+                                  entries: parsed.entries, directory: playlistStore.directory)
+        } catch { showError("Could Not Open Playlist", error) }
+    }
+
+    private func delete(_ playlist: Playlist) {
+        do {
+            try playlistStore.delete(id: playlist.id)
+            if selection == playlist.fileURL { selection = nil }
+        } catch {
+            showError("Could Not Delete Playlist", error)
+        }
+    }
+
+    private func showError(_ title: String, _ error: Error) {
+        errorTitle = title
+        errorMessage = error.localizedDescription
     }
 
     // MARK: - Left: list of playlists
@@ -62,7 +133,26 @@ struct PlaylistsView: View {
                         .help("Playlists that aren't on the iPod yet")
                 }
 
+                Button(action: newPlaylist) {
+                    Label("New Playlist", systemImage: "plus")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .help("New Playlist")
+
+                Button {
+                    showRecent = true
+                } label: {
+                    Label("Detect Recent Add", systemImage: "clock.arrow.circlepath")
+                        .labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .help("Detect Recent Add")
+                .disabled(libraryStore.libraryRoot == nil)
+
                 Menu {
+                    Button("Import Playlist…", action: importPlaylist)
+                    Divider()
                     Button("Select All") { playlistStore.selectAll() }
                         .disabled(playlistStore.playlists.isEmpty || libraryStore.selectionIsLocked)
                     Button("Deselect All") { playlistStore.clearSelection() }
@@ -101,9 +191,11 @@ struct PlaylistsView: View {
                             checkState: isChecked(playlist) ? .on : .off,
                             locked: libraryStore.selectionIsLocked,
                             isNew: playlistStore.isNew(playlist),
-                            onToggle: { playlistStore.toggleSelected(playlist) }
+                            onToggle: { playlistStore.toggleSelected(playlist) },
+                            onDelete: { playlistToDelete = playlist }
                         )
-                        .tag(playlist.id)
+                        .tag(playlist.fileURL)
+                        .listRowSeparator(.hidden)
                         .contextMenu {
                             Button(playlistStore.isSelected(playlist) ? "Don't Sync" : "Sync to iPod") {
                                 playlistStore.toggleSelected(playlist)
@@ -116,7 +208,8 @@ struct PlaylistsView: View {
                         }
                     }
                 }
-                .listStyle(.sidebar)
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
             }
 
             HStack {
@@ -137,7 +230,6 @@ struct PlaylistsView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(.regularMaterial)
             .overlay(alignment: .top) { Divider() }
         }
     }
@@ -149,15 +241,10 @@ struct PlaylistsView: View {
                 .foregroundStyle(.tertiary)
             Text("No playlists")
                 .font(.headline)
-            Text("Put .m3u files in the playlist folder, then refresh.")
+            Text("Create a playlist or import an existing M3U or M3U8 file.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Show Folder in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([playlistStore.directory])
-            }
-            .controlSize(.small)
-            .padding(.top, 2)
         }
         .padding(20)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -167,113 +254,23 @@ struct PlaylistsView: View {
 
     @ViewBuilder
     private var detail: some View {
-        if let id = selection, let playlist = playlistStore.playlists.first(where: { $0.id == id }) {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
-                    Text(playlist.name)
-                        .font(.title3)
-                        .fontWeight(.semibold)
-                    if playlistStore.isNew(playlist) {
-                        Text("New")
-                            .font(.caption2)
-                            .fontWeight(.medium)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.accentColor.opacity(0.18), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
-                            .help("Not on the iPod yet")
-                    }
-                    Spacer()
-                    Text("\(playlist.trackCount) tracks")
-                        .foregroundStyle(.secondary)
-                        .font(.subheadline)
-                }
-                .padding(.horizontal, 16)
-                .padding(.top, 8)
-
-                // Checking a playlist now selects its tracks, so this warning
-                // no longer fires for unchecked music. What's left is entries
-                // pointing outside the library, which no amount of checking can
-                // fix — worth surfacing, since the .m3u looks fine on disk.
-                if isChecked(playlist), unsyncedEntryCount(playlist) > 0 {
-                    HStack(spacing: 6) {
-                        Label("\(unsyncedEntryCount(playlist)) of \(playlist.trackCount) entries aren't in your library", systemImage: "exclamationmark.circle")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        Spacer()
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-                    .help("These entries point at files outside your music library folder, so there's nothing for My Pod to copy. The rest of the playlist syncs normally.")
-                }
-
-                Divider()
-                    .padding(.top, 8)
-
-                if playlist.entries.isEmpty {
-                    emptyPlaylistState
-                } else {
-                    entryList(for: playlist)
-                }
-
-                Divider()
-
-                HStack(spacing: 6) {
-                    Text(playlist.fileURL.lastPathComponent)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer()
-                    Button("Show in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([playlist.fileURL])
-                    }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 6)
-            }
+        if let url = selection, let playlist = playlistStore.playlists.first(where: { $0.fileURL == url }) {
+            PlaylistDetailView(
+                playlist: playlist,
+                isChecked: isChecked(playlist),
+                isNew: playlistStore.isNew(playlist),
+                libraryStore: libraryStore,
+                onEdit: { edit(playlist) }
+            )
+            .id(playlist.fileURL)
         } else {
-            VStack(spacing: 12) {
-                Image(systemName: "music.note.list")
-                    .font(.system(size: 56))
-                    .foregroundStyle(.tertiary)
-                Text("Select a playlist")
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-            }
+            ContentUnavailableView(
+                "Select a Playlist",
+                systemImage: "music.note.list",
+                description: Text("Choose a playlist to see its tracks and sync status.")
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-    }
-
-    private var emptyPlaylistState: some View {
-        VStack(spacing: 6) {
-            Text("This playlist is empty")
-                .foregroundStyle(.secondary)
-            Text("Add tracks to the .m3u file, then refresh.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    /// Whether a sync would actually write this entry.
-    ///
-    /// Checking a playlist now selects its tracks, so an entry only fails here
-    /// for one of two reasons: the playlist itself isn't checked, or the file
-    /// sits outside the scanned library and there is nothing to select. The
-    /// second is the interesting one — a `.m3u` pointing at music that isn't
-    /// under the library root can never sync, however it's checked.
-    private func willSync(_ entry: PlaylistEntry) -> Bool {
-        let path = entry.resolvedURL(libraryRoot: libraryStore.libraryRoot).path
-        let selected = libraryStore.effectiveSelectedPaths
-        if selected.contains(path) { return true }
-        // A .m3u written by another tool can carry the opposite Unicode
-        // normalization for the same filename — macOS hands out NFD paths,
-        // most other things write NFC.
-        if selected.contains(path.precomposedStringWithCanonicalMapping) { return true }
-        return selected.contains(path.decomposedStringWithCanonicalMapping)
     }
 
     /// Whole-library mode syncs every playlist, so the row reads as checked
@@ -282,21 +279,6 @@ struct PlaylistsView: View {
         libraryStore.selectionIsLocked || playlistStore.isSelected(playlist)
     }
 
-    private func unsyncedEntryCount(_ playlist: Playlist) -> Int {
-        playlist.entries.reduce(0) { $0 + (willSync($1) ? 0 : 1) }
-    }
-
-    private func entryList(for playlist: Playlist) -> some View {
-        List {
-            ForEach(Array(playlist.entries.enumerated()), id: \.element.id) { _, entry in
-                EntryRow(
-                    entry: entry,
-                    libraryRoot: libraryStore.libraryRoot,
-                    willSync: willSync(entry)
-                )
-            }
-        }
-    }
 }
 
 private struct PlaylistRow: View {
@@ -305,6 +287,7 @@ private struct PlaylistRow: View {
     let locked: Bool
     let isNew: Bool
     let onToggle: () -> Void
+    let onDelete: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -329,45 +312,189 @@ private struct PlaylistRow: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .monospacedDigit()
+
+            Button(role: .destructive, action: onDelete) {
+                Image(systemName: "trash")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 20)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel("Delete \(playlist.name)")
+            .help("Delete Playlist…")
         }
     }
 }
 
-private struct EntryRow: View {
-    let entry: PlaylistEntry
-    let libraryRoot: URL?
-    /// False when the entry's track isn't checked in the Music tab — the iPod
-    /// copy of the playlist will skip it.
-    let willSync: Bool
-
-    private var resolved: URL { entry.resolvedURL(libraryRoot: libraryRoot) }
-    private var exists: Bool { FileManager.default.fileExists(atPath: resolved.path) }
+private struct PlaylistDetailView: View {
+    let playlist: Playlist
+    let isChecked: Bool
+    let isNew: Bool
+    let libraryStore: MusicLibraryStore
+    let onEdit: () -> Void
 
     var body: some View {
-        HStack(spacing: 8) {
-            Image(systemName: exists ? "music.note" : "exclamationmark.triangle")
-                .foregroundStyle(exists ? AnyShapeStyle(.secondary) : AnyShapeStyle(Color.orange))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(entry.displayTitle)
+        let entries = playlist.entries.map { entry in
+            let url = entry.resolvedURL(libraryRoot: libraryStore.libraryRoot)
+            return (entry: entry, url: url, track: libraryStore.track(matchingFilePath: url.path))
+        }
+        let unmatched = entries.count { $0.track == nil }
+
+        VStack(spacing: 0) {
+            header
+            Divider()
+
+            if entries.isEmpty {
+                ContentUnavailableView(
+                    "No Tracks",
+                    systemImage: "music.note",
+                    description: Text("Click Edit to add tracks.")
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                if unmatched > 0 {
+                    Label("\(unmatched) of \(entries.count) tracks couldn’t be matched to the music library",
+                          systemImage: "exclamationmark.circle")
+                        .font(.callout)
+                        .foregroundStyle(.orange)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 8)
+                    Divider()
+                }
+
+                ScrollView {
+                    LazyVStack(spacing: 0) {
+                        ForEach(Array(entries.enumerated()), id: \.element.entry.id) { offset, item in
+                            PlaylistDetailTrackRow(
+                                position: offset + 1,
+                                entry: item.entry,
+                                url: item.url,
+                                track: item.track
+                            )
+                            if offset + 1 < entries.count {
+                                Divider().padding(.leading, 52)
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+
+            Divider()
+            footer
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var header: some View {
+        HStack(alignment: .top, spacing: 12) {
+            Image(systemName: "music.note.list")
+                .font(.title3)
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 38, height: 38)
+                .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(playlist.name)
+                    .font(.title3.weight(.semibold))
                     .lineLimit(1)
-                Text(entry.displayArtistAlbum)
+                    .help(playlist.name)
+                    .accessibilityAddTraits(.isHeader)
+
+                Text(playlist.trackCount == 1 ? "1 track" : "\(playlist.trackCount) tracks")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
-            .foregroundStyle(willSync || !exists ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
-            Spacer()
-            if !exists {
-                Text("Missing")
-                    .font(.caption2)
-                    .foregroundStyle(.orange)
-            } else if !willSync {
-                Text("Won't sync")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .help("Either this playlist isn't checked, or the file sits outside your music library folder.")
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            VStack(alignment: .trailing, spacing: 4) {
+                Button("Edit", action: onEdit)
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("Edit Playlist")
+                    .help("Edit this playlist")
+
+                Label(isChecked ? "Selected for sync" : "Not selected for sync",
+                      systemImage: isChecked ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(isChecked ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.secondary))
+                if isNew {
+                    Text("Not on iPod yet")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .font(.caption)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+    }
+
+    private var footer: some View {
+        HStack(spacing: 12) {
+            Label(playlist.fileURL.lastPathComponent, systemImage: "doc")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .help(playlist.fileURL.path)
+            Spacer(minLength: 0)
+            Button("Show in Finder") {
+                NSWorkspace.shared.activateFileViewerSelecting([playlist.fileURL])
+            }
+            .buttonStyle(.borderless)
+            .fixedSize()
+        }
+        .font(.caption)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+    }
+}
+
+private struct PlaylistDetailTrackRow: View {
+    let position: Int
+    let entry: PlaylistEntry
+    let url: URL
+    let track: LibraryTrack?
+
+    var body: some View {
+        let title = track?.title ?? entry.displayTitle
+        let subtitle = track.map { "\($0.artist) — \($0.album)" } ?? entry.displayArtistAlbum
+
+        HStack(spacing: 10) {
+            Text(position, format: .number)
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+                .frame(width: 26, alignment: .trailing)
+                .accessibilityLabel("Track \(position)")
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .lineLimit(1)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            if !FileManager.default.fileExists(atPath: url.path) {
+                status("File missing", icon: "exclamationmark.triangle")
+            } else if track == nil {
+                status("Not in library", icon: "music.note")
             }
         }
-        .help(entry.path)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 7)
+        .frame(minHeight: 38)
+        .help([title, subtitle, entry.path].filter { !$0.isEmpty }.joined(separator: "\n"))
+    }
+
+    private func status(_ title: String, icon: String) -> some View {
+        Label(title, systemImage: icon)
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .fixedSize()
     }
 }
